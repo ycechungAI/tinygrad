@@ -1,17 +1,16 @@
 import inspect, functools, itertools
 from tinygrad.device import BufferStorage, BufferSpec, Buffer, Compiled, HostAllocator, MMIOInterface, Program, ProfileGraphEntry, ProfileGraphEvent
-from tinygrad.renderer import Renderer, cstyle, nir, ptx, llvmir, wgsl
+from tinygrad.renderer import Renderer, cstyle, nir, ptx, llvmir, wgsl, x86
 from tinygrad.renderer.cstyle import CStyleLanguage
 from tinygrad.uop.ops import UOp, Ops, UPat, PatternMatcher, KernelInfo, uopfunc
 from tinygrad.dtype import dtypes
 from tinygrad.helpers import getenv, dedup, prod, panic, cpu_events, perf_counter_us, NULL_ALLOW_COPYOUT, PROFILE
-from tinygrad.engine.realize import get_call_kernel_args
-from tinygrad.runtime.support.hcq2 import HWQueue, layout_args, pack_args
+from tinygrad.codegen.hcq2 import HWQueue, layout_args, pack_args, get_call_kernel_args
 
 class NullRenderer(CStyleLanguage):
   has_local = False
   float4 = "float4"
-  barrier = "// BARRIER"
+  barrier = {**CStyleLanguage.barrier, None: "// BARRIER"}
   type_map = {**CStyleLanguage.type_map, **{dt:dt.name for dt in dtypes.fp8s}}
   code_for_op = {**CStyleLanguage.code_for_op, Ops.THREEFRY: lambda a,b,dtype: f"threefry({a},{b})", Ops.MAX: lambda a,b,dtype: f"max({a},{b})"}
   def asm(self, prg: UOp, lin: UOp) -> bytes:
@@ -33,7 +32,7 @@ class NullQueue(HWQueue):
     kernargs = UOp(Ops.LINEAR, src=tuple(pack_args(layout_args(args), 8 * max(len(args), 1))), arg="kernargs")
     self.cmd(EXEC, kernargs, len(args), self.event(self.devs[0], prg.src[0].arg.function_name, prg.key))
   def copy(self, dst:UOp, src:UOp, sz:int): self.cmd(COPY, dst, src, self.event(f"{src.device}:SDMA:0", f"{src.device} -> {dst.device}"))
-  def wait(self, signal:UOp, value:UOp, eq:bool=False): self.cmd(WAIT, signal, value, int(eq))
+  def wait(self, signal:UOp, value:UOp): self.cmd(WAIT, signal, value)
   def signal(self, signal:UOp, value:UOp): self.cmd(STORE, signal, value)
   def timestamp(self, signal:UOp): self.cmd(TIMESTAMP, signal.getaddr(self.devs) + UOp.const(8, dtypes.uint64))
   def submit(self, cmdbuf): return null_submit(cmdbuf, UOp.alloc((1,), dtypes.uint8, device=self.devs[0], name="doorbell"))
@@ -62,16 +61,15 @@ Compiled.pm_encode += PatternMatcher([
 ])
 
 class NullDevice(Compiled):
-  host = property(lambda self: self.device)
+  renderers = dedup([NullRenderer] + [r for m in [cstyle, nir, ptx, llvmir, wgsl, x86] for r in m.__dict__.values()
+                                      if inspect.isclass(r) and issubclass(r, Renderer)])
   timeline = functools.cached_property(lambda self: self.host_buffer(16))
   error_state = functools.cached_property(lambda self: self.host_buffer(8))
 
   def __init__(self, device:str):
     assert (emu:=getenv("EMULATE", "")) == "", \
       "EMULATE is deprecated, use DEV=NULL:HIP:"+{"AMD":"gfx1100", "AMD_RDNA4":"gfx1201", "AMD_CDNA4":"gfx950"}.get(emu, "<arch>")
-    renderers = [NullRenderer] + [r for m in [cstyle, nir, ptx, llvmir, wgsl] for r in m.__dict__.values()
-                                  if inspect.isclass(r) and issubclass(r, Renderer)]
-    super().__init__(device, NullAllocator(self), dedup(renderers), NullProgram)
+    super().__init__(device, NullAllocator(self), NullProgram)
 
   # its memory is fake: every placeholder on it gets host memory
   def host_buffer(self, n:int) -> Buffer: return Buffer(self.device, n, opaque=memoryview(bytearray(n)), options=BufferSpec(external_ptr=1))

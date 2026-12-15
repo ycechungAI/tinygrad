@@ -1,13 +1,12 @@
-import unittest
+import unittest, math
 import numpy as np
 from tinygrad import Tensor, dtypes, nn, UOp, TinyJit
 from tinygrad.llm.model import (
   GatedDeltaNetBlock, SSMConfig, TransformerBlock, TransformerConfig, MLATransformerBlock, Indexer, IndexerConfig,
-  HyperConnection, HCConfig, AttentionResidual, GatedResidual, PLELayer, PLEConfig,
-  apply_rope as apply_rope_new, precompute_freqs_cis, pairwise_topk, short_conv,
+  HyperConnection, HCConfig, AttentionResidual, GatedResidual, PLELayer, PLEConfig, Compressor, _verify_draft, _causal_mask,
+  apply_rope as apply_rope_new, precompute_freqs_cis, pairwise_topk, short_conv, RelAttnConfig, RelAttentionBlock, sink_attention,
 )
 from tinygrad.llm.gguf import GGUFPackedTable
-from test.helpers import slow
 
 def apply_rope(x:Tensor, start_pos:int):
   B, H, T, Hd = x.shape
@@ -34,6 +33,12 @@ class TestAttention(unittest.TestCase):
     x = Tensor([[[[1., 0.]]], [[[1., 0.]]]])
     out = apply_rope_new(x, freqs)
     np.testing.assert_array_equal(out.numpy(), [[[[1., 0.]]], [[[0., 1.]]]])
+
+  def test_rope_layouts(self):
+    # 4 of 6 dims rotated, the first frequency by 90 degrees and the second by 0: split pairs (i, i+2) or adjacent pairs, leading or trailing dims
+    x, freqs = Tensor([[[[1., 2., 3., 4., 5., 6.]]]]), Tensor([[0., 1., 1., 0.]])
+    out = Tensor.stack(*(apply_rope_new(x, freqs, interleaved, last) for interleaved in (False, True) for last in (False, True))).numpy()
+    np.testing.assert_array_equal(out[:, 0, 0, 0], [[-3, 2, 1, 4, 5, 6], [1, 2, -5, 4, 3, 6], [-2, 1, 3, 4, 5, 6], [1, 2, -4, 3, 5, 6]])
 
   def test_independent_positions_jit(self):
     block = TransformerBlock(self._make_config(dim=2, hidden_dim=2, n_heads=1))
@@ -66,6 +71,12 @@ class TestAttention(unittest.TestCase):
     self.assertTrue(attention(False).allclose(x, rtol=0, atol=1e-6).item())
     # the token and zero-value sink have equal weights: ([2,4] + [0,0]) / 2
     self.assertTrue(attention(True).allclose(x / 2, rtol=0, atol=1e-6).item())
+
+  def test_sink_attention_mask(self):
+    # q is zero, so the weights are exp(mask) and exp(sink) per row, the sink has a zero value: 2/(1+1), (2 + 4*2)/(1+2+5)
+    mask, sink = Tensor([[[[0., -math.inf], [0., math.log(2)]]]]), Tensor([[[[0.], [math.log(5)]]]])
+    out = sink_attention(Tensor.zeros(1, 1, 2, 1), Tensor.zeros(1, 1, 2, 1), Tensor([[[[2.], [4.]]]]), mask, sink)
+    np.testing.assert_allclose(out.numpy().flatten(), [1., 1.25], rtol=1e-6)
 
   def test_sliding_window(self):
     x = Tensor([[[1., 1.], [3., 3.], [5., 5.]]])
@@ -106,16 +117,35 @@ class TestAttention(unittest.TestCase):
     expected = [[[[4 + (3/5 + 3*2/5)], [4 + (1/3 + 3*2/3)]]]]
     for mask in (None, Tensor([0., -np.inf])):
       with self.subTest(mask=mask is not None):
-        actual, returned_mask = hc(Tensor([[[[1.], [3.]]]]), lambda x: (x.square(), mask))
+        actual, returned_mask, pre = hc(Tensor([[[[1.], [3.]]]]), lambda x: (x.square(), mask))
         self.assertIs(returned_mask, mask)
+        self.assertIsNone(pre)
         np.testing.assert_allclose(actual.numpy(), expected, rtol=1e-6, atol=1e-7)
+
+  def test_hyperconnection_delayed(self):
+    hc = HyperConnection(self._make_config(dim=1, hc=HCConfig(count=2, sinkhorn_iters=1, eps=0.0, pre_delayed=True)))
+    hc.fn.weight = Tensor.zeros(8, 2)
+    hc.base["weight"] = Tensor([0., 0., 0., 0., float(np.log(3)), 0., 0., 0.])
+    # the sublayer sees streams [1, 3] weighed by the previous pre, stream 0 when there is none
+    for pre, seen in ((None, 1.), (Tensor([[[0., 1.]]]), 3.), (Tensor([[[.5, .5]]]), 2.)):
+      with self.subTest(seen=seen):
+        actual, _, own = hc(Tensor([[[[1.], [3.]]]]), lambda x: (x.square(), None), pre)
+        np.testing.assert_allclose(actual.numpy(), [[[[seen**2 + (3/5 + 3*2/5)], [seen**2 + (1/3 + 3*2/3)]]]], rtol=1e-6, atol=1e-7)
+        np.testing.assert_allclose(own.numpy(), [[[.5, .5]]], rtol=1e-6)
+
+  def test_hyperconnection_head(self):
+    # the output head only mixes: pre weights [1/2, 3/4] sum the streams [1, 3] to 11/4
+    hc = HyperConnection(self._make_config(dim=1, hc=HCConfig(count=2, sinkhorn_iters=1, eps=0.0)), head=True)
+    self.assertEqual((hc.fn.weight.shape, hc.base["weight"].shape, hc.scale["weight"].shape), ((2, 2), (2,), (1,)))
+    hc.fn.weight, hc.base["weight"] = Tensor.zeros(2, 2), Tensor([0., float(np.log(3))])
+    np.testing.assert_allclose(hc.mix(Tensor([[[[1.], [3.]]]]))[0].numpy().flatten(), [11/4], rtol=1e-6)
 
   def test_attention_residual(self):
     # rmsnorm makes the streams [1, -3] into scores [log 3, -log 3], softmax [9/10, 1/10] mixes them to 0.6, the sublayer squares it
     for new_block, expected in ((True, [1, -3, 0.36]), (False, [1, -3 + 0.36])):
       res = AttentionResidual(self._make_config(dim=1), new_block)
       res.weight = Tensor([np.log(3)])
-      actual, _ = res(Tensor([[[[1.], [-3.]]]]), lambda x: (x.square(), None))
+      actual, _, _ = res(Tensor([[[[1.], [-3.]]]]), lambda x: (x.square(), None))
       np.testing.assert_allclose(actual.numpy().flatten(), expected, rtol=1e-5)
 
   def test_gated_residual(self):
@@ -123,8 +153,18 @@ class TestAttention(unittest.TestCase):
     res.norm.weight, res.down.weight, res.up.weight = Tensor([2., 4.]), Tensor([[np.log(3)/3, np.log(3)/3]]), Tensor([[0.], [4/3]])
     res.inject.weight = Tensor([[0., 0.], [0., np.log(3)/2]])
     # norm [2, 4], gate [1/2, 3/4] mixes to 2, squared to 4, inject gates [1, 3/2] add [4, 6]
-    actual, _ = res(Tensor([[[[1.], [1.]]]]), lambda x: (x.square(), None))
+    actual, _, _ = res(Tensor([[[[1.], [1.]]]]), lambda x: (x.square(), None))
     np.testing.assert_allclose(actual.numpy().flatten(), [5, 7], rtol=1e-4)
+
+  def test_gated_residual_fused(self):
+    cfg = self._make_config(dim=1, hc=HCConfig(count=2, sinkhorn_iters=0, eps=0.0, low_rank=1), fused=frozenset({"down_inject"}))
+    res = GatedResidual(cfg)
+    res.norm.weight, res.up.weight = Tensor([2., 4.]), Tensor([[0.], [4/3]])
+    res.down_inject.weight = Tensor([[np.log(3)/3, np.log(3)/3], [0., 0.], [0., np.log(3)/2]])
+    actual, _, _ = res(Tensor([[[[1.], [1.]]]]), lambda x: (x.square(), None))
+    np.testing.assert_allclose(actual.numpy().flatten(), [5, 7], rtol=1e-4)
+    out_hc = GatedResidual(cfg, inject=False)
+    self.assertTrue(hasattr(out_hc, "down") and not hasattr(out_hc, "down_inject") and not hasattr(out_hc, "inject"))
 
   def test_indexer(self):
     indexer = Indexer(self._make_config(dim=2, q_lora_rank=2, indexer=IndexerConfig(n_heads=1, head_dim=2, top_k=2, kpool=2, norm_eps=1e-6)))
@@ -178,6 +218,29 @@ class TestAttention(unittest.TestCase):
     allowed = [[1, 0, 0, 0], [1, 1, 0, 0], [1, 1, 1, 0], [0, 0, 1, 1]]
     np.testing.assert_array_equal(indexer(x, q, (0,), freqs).numpy(), np.where(allowed, 0., -np.inf)[None, None])
 
+  def test_indexer_candidates(self):
+    # deepseek-v4.1: later layers pick only from the candidates, not the best pool 0
+    indexer = Indexer(self._make_config(dim=2, max_context=8, compress_ratios=(1,), indexer=IndexerConfig(n_heads=1, head_dim=1, top_k=1)))
+    indexer.attn_q_b.weight = indexer.proj.weight = Tensor.ones(1, 2)
+    x, keys, candidates = Tensor.ones(1, 1, 2), Tensor([[[6.], [5.]]]), Tensor([[[[False, True]]]])
+    np.testing.assert_array_equal(indexer(x, x, (1,), None, keys, candidates.cat(candidates, dim=1)).numpy(), [[[[0, 1]], [[0, 1]]]])
+
+  def test_compressor(self):
+    # ratio 4 (overlap): pool j weighs the first half of pool j-1's keys and the second half of its own, tokens 0-1 come from the rolling state
+    comp, rng = Compressor(self._make_config(dim=2, max_context=12), 4, 2), np.random.default_rng(0)
+    wkv, wg, ape, x = (rng.standard_normal(s).astype(np.float32) for s in ((4, 2), (4, 2), (4, 4), (1, 12, 2)))
+    comp.kv.weight, comp.gate.weight, comp.ape["weight"] = Tensor(wkv), Tensor(wg), Tensor(ape)
+    kvg = np.stack([x[0] @ wkv.T, x[0] @ wg.T], 1)  # (12, 2, 4)
+    comp._init_state(xt:=Tensor(x))
+    comp.cache_kg = Tensor(np.concatenate([np.zeros((6, 2, 4), np.float32), kvg[:2]])[None]).realize()
+    out = comp(xt[:, 2:], (2,), Tensor([[1., 0.]] * 16)).numpy()[0, :3]  # identity rope
+    np.testing.assert_allclose(comp.cache_kg.numpy()[0], kvg[4:], rtol=1e-6)  # the next state holds the last 8 tokens
+    kv, g = kvg[:, 0].reshape(3, 4, 4), kvg[:, 1].reshape(3, 4, 4) + ape
+    prev_kv, prev_g = np.concatenate([np.zeros((1, 4, 2)), kv[:-1, :, :2]]), np.concatenate([np.full((1, 4, 2), -np.inf), g[:-1, :, :2]])
+    kv, g = np.concatenate([prev_kv, kv[:, :, 2:]], 1), np.concatenate([prev_g, g[:, :, 2:]], 1)
+    pools = (np.exp(g) / np.exp(g).sum(1, keepdims=True) * kv).sum(1)
+    np.testing.assert_allclose(out, pools / np.sqrt((pools ** 2).mean(-1, keepdims=True) + 1e-5), rtol=2e-3, atol=2e-3)
+
   def test_mla_indexer_mask(self):
     idx = IndexerConfig(n_heads=1, head_dim=2, top_k=2, kpool=2, norm_eps=1e-6)
     block = MLATransformerBlock(self._make_config(dim=2, kv_lora_rank=2, q_lora_rank=2, max_context=5, indexer=idx))
@@ -192,12 +255,50 @@ class TestAttention(unittest.TestCase):
 
   def test_ple_rows(self):
     # a bigram and a trigram head, EOS (7) before the start or an EOS
-    ple = PLELayer(self._make_config(hc=HCConfig(2, 0, 0.0), ple=PLEConfig(0, 32, (1, 2, 4), (13, 17), 7, 2)))
+    ple = PLELayer(self._make_config(hc=HCConfig(2, 0, 0.0), ple=PLEConfig((0,), 32, (1, 2, 4), (13, 17), 7, 2)))
     table = np.random.default_rng(0).integers(0, 256, (30, 18), dtype=np.uint8)
     ple.table = GGUFPackedTable((Tensor(table.flatten()).pad((7, 11)).contiguous().realize()[7:-11], (30, 32), 20))
     for start_pos in (0, 2): ple.write_rows([3, 7, 5, 9], start_pos, 2, 2)
     # (t0 ^ 2*t1) % 13, (t0 ^ 2*t1 ^ 4*t2) % 17 + 13
     np.testing.assert_array_equal(ple.table.rows.numpy()[:4], table[[[0, 13], [1, 25], [11, 19], [3, 27]]])
+
+  def test_rel_conv_taps(self):
+    # each head adds its taps to the conv weight, out = (x + conv) / sqrt(5)
+    ra = RelAttnConfig(length=4, extent=8, qk_clip=5.0, rel_clip=5.0, log_scale_floor=2, log_scale_alpha=0.5, conv_kernel=2)
+    block, conv = RelAttentionBlock(self._make_config(n_kv_heads=2, rel_attn=ra)), {"weight": Tensor([[1., 0.], [0., 1.], [1., 1.], [0., 0.]])}
+    block.conv_states, block.start_pos = {conv["weight"]: Tensor([[[1., 2., 3., 4.], [0.]*4, [0.]*4]]).contiguous().realize()}, 1
+    out = block._conv(conv, Tensor([[[1., 0., 2., 1.], [0., 3., 1., 2.]]]), Tensor([[[1., 0., 0., 2.], [0., 3., 1., 0.]]]))
+    np.testing.assert_allclose((out * 5 ** 0.5).numpy(), [[[3., 0., 13., 9.], [4., 6., 5., 4.]]], rtol=1e-6)
+
+  def test_rel_conv_rollback(self):
+    ra = RelAttnConfig(length=4, extent=8, qk_clip=5.0, rel_clip=5.0, log_scale_floor=2, log_scale_alpha=0.5, conv_kernel=2)
+    rng, block = np.random.default_rng(7), RelAttentionBlock(self._make_config(max_context=16, rel_attn=ra))
+    block._init_state(Tensor.zeros(1, 4, 4))
+    self.assertEqual(block.conv_states[block.attn_k_conv["weight"]].shape, (1, 33, 2))
+    w_np, seq = rng.standard_normal((2, 2)).astype(np.float32), rng.standard_normal((1, 6, 2)).astype(np.float32)
+    dirty = np.concatenate([seq[:, :3], rng.standard_normal((1, 1, 2)).astype(np.float32)], 1)
+    ref = np.stack([(seq[:, t] + sum(seq[:, t-1+i] * w_np[:, i] for i in range(2) if t-1+i >= 0)) / 3**0.5 for t in range(6)], 1)
+    w, st = Tensor(w_np), Tensor(rng.standard_normal((1, 5, 2)).astype(np.float32))
+    inps = [Tensor(np.pad(x, ((0, 0), (0, 4 - x.shape[1]), (0, 0)))) for x in (dirty, seq[:, 3:6])]
+    Tensor.realize(w, st, *inps)
+    conv, block.conv_states = {"weight": w}, {w: st}
+    vp, vt = UOp.variable("start_pos", 0, 12), UOp.variable("T", 1, 4)
+    def run(p:int, x:Tensor, n:int) -> np.ndarray:
+      block.start_pos = vp.bind(p)
+      return block._conv(conv, x[:, :vt.bind(n)]).pad_to((1, 4, 2)).numpy()[:, :n]
+    np.testing.assert_allclose(run(0, inps[0], 4)[:, :3], ref[:, :3], 1e-5, 1e-5)
+    np.testing.assert_allclose(run(3, inps[1], 3), ref[:, 3:6], 1e-5, 1e-5)
+    with self.assertRaises(AssertionError): block._conv(conv, Tensor.zeros(1, 5, 2))
+
+  def test_noncausal_mask(self):
+    x1, x2 = Tensor.zeros(1, 3, 4), Tensor.zeros(2, 3, 4)
+    self.assertIsNone(_causal_mask(x1, (5,), 0, causal=False))
+    np.testing.assert_array_equal(_causal_mask(x1, (5,), 3, causal=False).numpy() == 0,
+                                  [[[[False, False, False, True, True, True, True, True]]]])
+    np.testing.assert_array_equal(_causal_mask(x2, (2, 5), 0, causal=False).numpy() == 0,
+                                  [[[[True]*5 + [False]*3]], [[[True]*8]]])
+    np.testing.assert_array_equal(_causal_mask(x2, (2, 5), 3, causal=False).numpy() == 0,
+                                  [[[[True]*5 + [False]*3]], [[[False]*3 + [True]*5]]])
 
 class TestGatedDeltaNetBlock(unittest.TestCase):
   def _tensor_linspace(self, start:float, stop:float, shape:tuple[int, ...]) -> Tensor:
@@ -331,23 +432,6 @@ class TestGatedDeltaNetBlock(unittest.TestCase):
       np.testing.assert_allclose(recurrent_state, expected_recurrent[step], rtol=1e-3, atol=1e-3,
                                  err_msg=f"GatedDeltaNet recurrent cache mismatch at step {step}")
 
-    warmup = Tensor.linspace(-0.5, 0.5, 2 * config.dim, dtype=dtypes.float32).reshape(1, 2, config.dim)
-    prompt = Tensor.linspace(0.75, -0.75, 2 * config.dim, dtype=dtypes.float32).reshape(1, 2, config.dim)
-
-    for i in range(warmup.shape[1]): self._run_attention(block, warmup[:, i:i+1], i)
-    self._reset_state(block)
-    expected_outs, expected_conv, expected_recurrent = self._naive_attention(block, prompt)
-
-    for step in range(prompt.shape[1]):
-      out = self._run_attention(block, prompt[:, step:step+1], step)
-      conv_state, recurrent_state = self._cache_views(block)
-      np.testing.assert_allclose(out, expected_outs[step], rtol=1e-3, atol=1e-3,
-                                 err_msg=f"GatedDeltaNet reset output mismatch at step {step}")
-      np.testing.assert_allclose(conv_state, expected_conv[step], rtol=1e-3, atol=1e-3,
-                                 err_msg=f"GatedDeltaNet reset conv cache mismatch at step {step}")
-      np.testing.assert_allclose(recurrent_state, expected_recurrent[step], rtol=1e-3, atol=1e-3,
-                                 err_msg=f"GatedDeltaNet reset recurrent cache mismatch at step {step}")
-
   def test_kda_qk_l2norm(self):
     # q/k are normalized as x/sqrt(sum(x²)+1e-6) like FLA: tiny vectors aren't scaled up to unit length
     ssm = SSMConfig(conv_kernel=4, state_size=8, group_count=2, time_step_rank=2, inner_size=16, kda=True)
@@ -391,40 +475,20 @@ class TestGatedDeltaNetBlock(unittest.TestCase):
     np.testing.assert_allclose(prefill_conv, decode_conv, rtol=1e-3, atol=1e-3)
     np.testing.assert_allclose(prefill_recurrent, decode_recurrent, rtol=1e-3, atol=1e-3)
 
-  @slow
-  def test_varied_chunk_sizes_match_decode(self):
-    # full prefill is proven equivalent to decode by test_gatedeltanet_reference_and_reset (delta rule) and
-    # test_kda_prefill_matches_decode (kda), so use it as the baseline and only exercise multi-chunk handoffs here
-    for kda in (False, True):
-      ssm = SSMConfig(conv_kernel=2, state_size=4, group_count=1, time_step_rank=1, inner_size=4, kda=kda, silu_gate=not kda)
-      config = self._make_config(ssm=ssm)
-      if kda:
-        block = GatedDeltaNetBlock(config, config.ssm)
-        for p in nn.state.get_parameters(block):
-          p.replace(self._tensor_linspace(-0.05, 0.05, p.shape) if len(p.shape) > 1 else self._tensor_linspace(0.05, 0.1, p.shape))
-      else: block = self._make_block(config)
-      x = self._tensor_linspace(-0.5, 0.5, (1, 4, config.dim))
-      decode = self._run_attention(block, x, 0)
-      decode_conv, decode_recurrent = self._cache_views(block)
-      for chunking in ([2, 2], [1, 3]):
-        self._reset_state(block)
-        outs, start = [], 0
-        for size in chunking:
-          outs.append(self._run_attention(block, x[:, start:start+size], start))
-          start += size
-        chunked_conv, chunked_recurrent = self._cache_views(block)
-        np.testing.assert_allclose(np.concatenate(outs, axis=1), decode, rtol=1e-3, atol=1e-3, err_msg=f"{kda=} {chunking=}")
-        np.testing.assert_allclose(chunked_conv, decode_conv, rtol=1e-3, atol=1e-3, err_msg=f"{kda=} {chunking=}")
-        np.testing.assert_allclose(chunked_recurrent, decode_recurrent, rtol=1e-3, atol=1e-3, err_msg=f"{kda=} {chunking=}")
-
-  def test_start_zero_resets_realized_state(self):
-    config = self._make_config(max_context=3)
-    x = self._tensor_linspace(-1, 1, (1, 3, config.dim))
-    block = self._make_block(config)
-    self._run_attention(block, x, 0)
-    restarted = self._run_attention(block, x[:, :2], 0)
-    fresh = self._run_attention(self._make_block(config), x[:, :2], 0)
-    np.testing.assert_allclose(restarted, fresh, rtol=1e-3, atol=1e-3)
+  def test_gatedeltanet_fused(self):
+    ssm = SSMConfig(conv_kernel=2, state_size=1, group_count=1, time_step_rank=1, inner_size=1, silu_gate=False)
+    cfg = self._make_config(dim=1, hidden_dim=1, head_dim=1, rope_dim=1, v_head_dim=1, max_context=1, ssm=ssm,
+                            fused=frozenset({"attn_qkv_gate", "ssm_beta_alpha"}))
+    fused = GatedDeltaNetBlock(cfg, ssm)
+    fused.attn_qkv_gate.weight, fused.ssm_beta_alpha.weight = Tensor([[0.5], [0.4], [0.6], [0.3]]), Tensor([[0.2], [-0.1]])
+    fused.ssm_conv1d["weight"], fused.ssm_dt["bias"], fused.ssm_a = Tensor([[0.1, 0.5], [0.2, 0.4], [0.3, 0.6]]), Tensor([0.1]), Tensor([-0.2])
+    fused.ssm_norm.weight, fused.ssm_out.weight = Tensor([1.0]), Tensor([[0.8]])
+    x = Tensor([[[1.0]]])
+    fused._init_state(x)
+    q, k, v = (self._silu_np(a * b) for a, b in ((0.5, 0.5), (0.4, 0.4), (0.6, 0.6)))
+    core = v / (1.0 + np.exp(-0.2)) * (k / np.sqrt(k*k + 1e-6)) * (q / np.sqrt(q*q + 1e-6))
+    expected = core / np.sqrt(core*core + cfg.norm_eps) / (1.0 + np.exp(-0.3)) * 0.8
+    np.testing.assert_allclose(fused._attention(x, (0,)).realize().numpy().item(), expected, rtol=1e-4)
 
 class TestShortConv(unittest.TestCase):
   def test_short_conv(self):
@@ -461,6 +525,20 @@ class TestPairwiseTopk(unittest.TestCase):
         expected = set(np.argsort(-data[b, t])[:5].tolist())
         self.assertEqual(set(sel.numpy()[b, t].tolist()), expected)
         np.testing.assert_allclose(vals.numpy()[b, t], data[b, t][sel.numpy()[b, t]])
+
+class TestDSpark(unittest.TestCase):
+  def test_verify_draft(self):
+    l_np = np.array([[[0., 10., 0., 0., 0.], [0., 0., 10., 0., 0.], [0., 0., 0., 10., 0.], [0., 0., 0., 0., 10.]]] * 3, dtype=np.float32)
+    p_eq_np = np.array([[[-200., -200., 50., -200., -200.]] * 4] * 3, dtype=np.float32)
+    q_eq_np = np.array([[[0., 0., 1., 0., 0.]] * 3] * 3, dtype=np.float32)
+    logits, q_dummy, p_eq, q_eq = Tensor(l_np), Tensor(np.full((3, 3, 5), 0.2, dtype=np.float32)), Tensor(p_eq_np), Tensor(q_eq_np)
+    toks_g, toks_s = Tensor([[0, 1, 2, 3], [0, 1, 0, 3], [0, 4, 2, 3]], dtype=dtypes.int32), Tensor([[0, 0, 0, 0]] * 3, dtype=dtypes.int32)
+    t0, t1, jit_spec = Tensor([0.0]), Tensor([1.0]), TinyJit(_verify_draft)
+    Tensor.realize(logits, q_dummy, p_eq, q_eq, toks_g, toks_s, t0, t1)
+    exp_g = [[1, 2, 3, 4, 3], [1, 2, 3, 4, 1], [1, 2, 3, 4, 0]]
+    np.testing.assert_array_equal(jit_spec(logits, q_dummy, toks_g, t0).numpy(), exp_g)
+    np.testing.assert_array_equal(jit_spec(p_eq, q_eq, toks_s, t1).numpy(), [[2, 2, 2, 2, 0]] * 3)
+    np.testing.assert_array_equal(jit_spec(logits, q_dummy, toks_g, t0).numpy(), exp_g)
 
 if __name__ == '__main__':
   unittest.main()

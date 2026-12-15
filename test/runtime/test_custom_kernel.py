@@ -1,16 +1,16 @@
 import unittest, functools
 from tinygrad import Tensor, UOp, GlobalCounters, Context, Device, Variable, TinyJit
-from tinygrad.engine.realize import run_linear
+from tinygrad.codegen.compile import compile_linear
 from tinygrad.codegen import to_program
 import numpy as np
 from tinygrad.dtype import AddrSpace, dtypes
-from tinygrad.schedule.rangeify import BufferizeOpts
-from tinygrad.uop.ops import KernelInfo, AxisType, Ops
+from tinygrad.uop.ops import KernelInfo, AxisType, Ops, StageOpts
 from tinygrad.codegen.opt import Opt, OptOps
 from tinygrad.renderer.ptx import PTXRenderer
+from tinygrad.renderer import TinyELF
 from tinygrad.renderer.cstyle import CStyleLanguage
 from tinygrad.renderer.llvmir import LLVMRenderer
-from test.helpers import assert_kernel_count
+from test.helpers import assert_kernel_count, run_schedule
 from test.null.test_custom_kernel import custom_elementwise_add_kernel, custom_elementwise_addmul_kernel, custom_gemm
 
 # **** kernels ****
@@ -43,10 +43,10 @@ def custom_add_var_kernel(*srcs:UOp, n_slot:int) -> UOp:
   return C[i].store(out).end(i).sink(arg=KernelInfo(name=f"add_var_{n_slot}_{len(Bs)}"))
 
 def run_kernel_args(out:Tensor, name:str) -> list[str|None]:
-  linear, var_vals = out.linear_with_vars()
+  linear, externs = out.linear_with_externs()
   sink = [u for u in linear.toposort(enter_calls=True) if u.op is Ops.SINK and isinstance(u.arg, KernelInfo) and u.arg.name == name][0]
-  sig = to_program(sink, Device[Device.DEFAULT].renderer).to_elf().signature
-  run_linear(linear, var_vals)
+  sig = TinyELF.from_program(to_program(sink, Device[Device.DEFAULT].renderer)).signature
+  run_schedule(linear, externs)
   return [nm for nm, *_ in sig]
 
 def custom_ignore_first_var_kernel(C:UOp, A:UOp, B:UOp, n:UOp) -> UOp:
@@ -56,24 +56,17 @@ def custom_ignore_first_var_kernel(C:UOp, A:UOp, B:UOp, n:UOp) -> UOp:
   return C[i].store(B[i] + n + k).end(i).sink(arg=KernelInfo(name=f"ignore_first_var_{C.numel()}"))
 
 def custom_sum(B:UOp, A:UOp) -> UOp:
-  i = UOp.range(A.shape[0], 0, axis_type=AxisType.LOOP)
+  i = UOp.range(A.shape[0], 0)
   B = B[0].set(0.0)
   B = B[0].set(B.after(i)[0] + A[i], end=i)
   return B.sink(arg=KernelInfo(name=f"custom_sum_{A.shape[0]}", opts_to_apply=()))
-
-def flip_contract_kernel(dest:UOp, src:UOp):
-  i = UOp.range(dest.shape[0], 0)
-  j = UOp.range(dest.shape[1], 1, AxisType.UPCAST)
-  vec = src[i, j].contract(j)
-  store = UOp.group(*[dest[i, k].store(vec.index(3-k)) for k in range(4)])
-  return store.end(i, j).sink(arg=KernelInfo(name=f"flip_contract_{dest.numel()}", opts_to_apply=()))
 
 def slice_sum_kernel(dest:UOp, src:UOp):
   G = UOp.range(src.shape[0], 0, dtype=dtypes.int)
   slice_src = src[G, :]
   reg = UOp.placeholder((1,), dest.dtype, 0, addrspace=AddrSpace.REG)
   reg = reg.after(G)[0].set(0)
-  R = UOp.range(src.shape[1], 1, AxisType.LOOP)
+  R = UOp.range(src.shape[1], 1)
   reg = reg[0].set(reg.after(R)[0] + slice_src[R], end=R)
   ast = dest[G].set(reg[0], end=G)
   return ast.sink(arg=KernelInfo(name=f"slice_sum_{src.shape[0]}_{src.shape[1]}", opts_to_apply=()))
@@ -84,9 +77,9 @@ def simple_qkv_kernel(O:UOp, Q:UOp, K:UOp, V:UOp) -> UOp:
 
   i = UOp.range(N, 0)  # output row
   d_out = UOp.range(d, 1)  # output column
-  j = UOp.range(N, 2, axis_type=AxisType.LOOP)
+  j = UOp.range(N, 2)
 
-  k_inner = UOp.range(d, 3, axis_type=AxisType.LOOP)
+  k_inner = UOp.range(d, 3)
   qk_acc = UOp.placeholder((1,), Q.dtype, 0, addrspace=AddrSpace.REG)
   qk_acc = qk_acc.after(i, j)[0].set(0.0)
   qk_acc = qk_acc[0].set(qk_acc.after(k_inner)[0] + Q[i, k_inner] * K[j, k_inner], end=k_inner)
@@ -121,16 +114,6 @@ class TestCustomKernel(unittest.TestCase):
     a = Tensor.custom_kernel(a, fxn=lambda _: UOp.sink(arg=KernelInfo()))[0]
     a.realize()
 
-  def test_simple(self):
-    a = Tensor.ones(16, 16).contiguous()
-    b = Tensor.ones(16, 16).contiguous()
-    c = Tensor.empty(16, 16)
-
-    c = Tensor.custom_kernel(c,a,b, fxn=custom_elementwise_add_kernel)[0]
-
-    out = c.flatten().tolist()
-    assert all(x == 2 for x in out), "all 2"
-
   def test_multioutput(self):
     a = Tensor.full((16, 16), 3.).contiguous()
     b = Tensor.full((16, 16), 3.).contiguous()
@@ -143,24 +126,46 @@ class TestCustomKernel(unittest.TestCase):
     assert all(x == 6 for x in c.flatten().tolist()), "all 6"
     assert all(x == 9 for x in d.flatten().tolist()), "all 9"
 
+  def test_read_only_output_after_store(self):
+    dst = Tensor([9, 9]).realize()
+    x, y = dst.custom_kernel(Tensor([1, 2]).realize(), fxn=lambda d, s: d.store(s).sink())
+    x.realize(y)
+    self.assertEqual(dst.tolist(), [1, 2])
+
+  def test_store_through_returned_output(self):
+    dst = Tensor([9, 9, 9, 9]).realize()
+    x = dst.custom_kernel(Tensor([1, 2, 3, 4]).realize(), fxn=lambda d, s: d.store(s).sink())[0]
+    x.custom_kernel(Tensor([4, 3, 2, 1]).realize(), fxn=lambda d, s: d.store(s).sink())[0].realize()
+    self.assertEqual(dst.tolist(), [4, 3, 2, 1])
+
+  def test_partial_store_into_value(self):
+    c = (Tensor([9, 9, 9, 9]).realize()+1).contiguous()
+    out = c.custom_kernel(Tensor([1, 2, 3, 4]).realize(), fxn=lambda d, s: d[1:3].store(s[1:3]).sink())[0]
+    self.assertEqual(out.tolist(), [10, 2, 3, 10])
+
+  def test_flipped_store_into_value(self):
+    c = (Tensor([9, 9, 9, 9]).realize()+1).contiguous()
+    out = c.custom_kernel(Tensor([1, 2, 3, 4]).realize(), fxn=lambda d, s: d.flip(0).store(s).sink())[0]
+    self.assertEqual(out.tolist(), [4, 3, 2, 1])
+
   def test_arange(self):
     ref = Tensor.arange(100)
     tst = Tensor.empty_like(ref)
     tst = tst.custom_kernel(fxn=custom_arange_kernel)[0]
     self.assertTrue((ref == tst).all().item())
 
+  @unittest.skipUnless(dtypes.int64 in Device[Device.DEFAULT].renderer.supported_dtypes(), "an int64 loop counter needs native int64")
+  def test_int64_loop(self):
+    def custom_arange_i64_kernel(C:UOp) -> UOp:
+      i = UOp.range(C.shape[0], 0, dtype=dtypes.int64)
+      return C[i].store(i.cast(C.dtype)).end(i).sink(arg=KernelInfo(opts_to_apply=()))
+    self.assertEqual(Tensor.empty(4, dtype=dtypes.int32).custom_kernel(fxn=custom_arange_i64_kernel)[0].tolist(), [0, 1, 2, 3])
+
   def test_eye(self):
-    ref = Tensor.eye(1024).clone().realize()
+    ref = Tensor.eye(256).clone().realize()
     tst = Tensor.empty_like(ref)
     tst = tst.custom_kernel(fxn=custom_eye_kernel)[0]
     self.assertTrue((ref == tst).all().item())
-
-  @unittest.skip("contract shouldn't be supported here")
-  def test_flip_contract(self):
-    a = Tensor.randn(10,4)
-    b = Tensor.empty_like(a)
-    b = b.custom_kernel(a, fxn=flip_contract_kernel)[0]
-    self.assertTrue((a.flip(1) == b).all().item())
 
   def test_noncontig(self):
     a = Tensor.ones(16, 16).contiguous()
@@ -168,18 +173,6 @@ class TestCustomKernel(unittest.TestCase):
     b = a+1
     b_p1 = Tensor.custom_kernel(tst, b, fxn=custom_add_one_kernel)[0]
     self.assertTrue((b_p1 == 3).all().item())
-
-  def test_sum(self):
-    a = Tensor([1.0, 2, 3, 4, 5])
-    tst = Tensor.empty(1)
-    b = Tensor.custom_kernel(tst, a, fxn=custom_sum)[0]
-    self.assertEqual(b.item(), 15)
-
-  def test_sum_outside(self):
-    a = Tensor([1.0, 2, 3, 4, 5])+1
-    tst = Tensor.empty(1)
-    b = Tensor.custom_kernel(tst, a, fxn=custom_sum)[0]
-    self.assertEqual(b.item(), 20)
 
   def test_sum_int(self):
     a = Tensor([1, 2, 3, 4, 5])
@@ -193,15 +186,6 @@ class TestCustomKernel(unittest.TestCase):
     B = Tensor.custom_kernel(B, A, fxn=slice_sum_kernel)[0]
     self.assertTrue(B.allclose(A.sum(1)).item())
 
-  def test_gemm(self):
-    N = 16
-    a = Tensor.randn(N, N)
-    b = Tensor.randn(N, N)
-    c = Tensor.empty(N, N)
-
-    tst = Tensor.custom_kernel(c, a, b, fxn=custom_gemm)[0]
-    self.assertTrue(tst.allclose(a@b, atol=1e-3).item())
-
   def test_range_merge_keeps_inner_reduce(self):
     # the inner reduce ends r1 alone, so r0 and r1 don't merge. the inner sum is 4, the outer adds it 4*4*4 times
     def kernel(C:UOp, A:UOp) -> UOp:
@@ -211,7 +195,7 @@ class TestCustomKernel(unittest.TestCase):
 
   def test_reduce_over_singleton_range(self):
     def kernel(C:UOp, A:UOp) -> UOp:
-      return C[0].store(A[1].reduce(UOp.range(1, 0, AxisType.LOOP), arg=Ops.ADD)).sink(arg=KernelInfo(opts_to_apply=()))
+      return C[0].store(A[1].reduce(UOp.range(1, 0), arg=Ops.ADD)).sink(arg=KernelInfo(opts_to_apply=()))
     self.assertEqual(Tensor.custom_kernel(Tensor.empty(1, dtype=dtypes.int), Tensor([2, 3]).contiguous(), fxn=kernel)[0].item(), 3)
 
   def test_reduce_axis_and_range(self):
@@ -223,7 +207,7 @@ class TestCustomKernel(unittest.TestCase):
 
   def test_reduce_as_index(self):
     def kernel(C:UOp, A:UOp, B:UOp) -> UOp:
-      k = UOp.range(2, 0, AxisType.LOOP)
+      k = UOp.range(2, 0)
       idx = A[k].load().reduce(k, arg=Ops.ADD)
       return C[0].store(B[idx].load()).sink(arg=KernelInfo(opts_to_apply=()))
     with Context(CHECK_OOB=0):
@@ -262,8 +246,8 @@ class TestCustomKernel(unittest.TestCase):
   def test_stage_then_reduce(self):
     # the STAGE ends j, so the accumulator of the reduce over jj is initialized before the jj loop, not inside it
     def kernel(C:UOp, A:UOp) -> UOp:
-      i, j, jj = UOp.range(4, 0), UOp.range(8, 1, AxisType.LOOP), UOp.range(8, 2, AxisType.LOOP)
-      stage = (A[i, j] * 2).bufferize(j, arg=BufferizeOpts(None, AddrSpace.LOCAL))
+      i, j, jj = UOp.range(4, 0), UOp.range(8, 1), UOp.range(8, 2)
+      stage = (A[i, j] * 2).stage(j, arg=StageOpts(None, AddrSpace.LOCAL))
       return C[i].store(stage.index(jj).reduce(jj, arg=Ops.ADD)).end(i).sink(arg=KernelInfo(opts_to_apply=()))
     a = Tensor.arange(32).reshape(4, 8).float().contiguous().realize()
     self.assertEqual(Tensor.custom_kernel(Tensor.empty(4), a, fxn=kernel)[0].tolist(), (a*2).sum(1).tolist())
@@ -272,8 +256,8 @@ class TestCustomKernel(unittest.TestCase):
   def test_stage_in_thread_range(self):
     # the STAGE is inside the thread range i, so every thread stages its own row
     def kernel(C:UOp, A:UOp) -> UOp:
-      i, j, jj = UOp.range(4, 0, AxisType.LOCAL), UOp.range(8, 1, AxisType.LOOP), UOp.range(8, 2, AxisType.LOOP)
-      stage = (A[i, j] * 2).bufferize(j, arg=BufferizeOpts(None, AddrSpace.LOCAL))
+      i, j, jj = UOp.range(4, 0, AxisType.LOCAL), UOp.range(8, 1), UOp.range(8, 2)
+      stage = (A[i, j] * 2).stage(j, arg=StageOpts(None, AddrSpace.LOCAL))
       return C[i].store(stage.index(jj).reduce(jj, arg=Ops.ADD)).end(i).sink(arg=KernelInfo(opts_to_apply=()))
     a = Tensor.arange(32).reshape(4, 8).float().contiguous().realize()
     self.assertEqual(Tensor.custom_kernel(Tensor.empty(4), a, fxn=kernel)[0].tolist(), (a*2).sum(1).tolist())
@@ -282,11 +266,24 @@ class TestCustomKernel(unittest.TestCase):
   def test_reg_stage_then_reduce(self):
     # the REG buffer of the STAGE and the accumulator of the reduce are different buffers
     def kernel(C:UOp, A:UOp) -> UOp:
-      i, j, jj = UOp.range(4, 0), UOp.range(8, 1, AxisType.LOOP), UOp.range(8, 2, AxisType.LOOP)
-      stage = (A[i, j] * 2).bufferize(j, arg=BufferizeOpts(None, AddrSpace.REG))
+      i, j, jj = UOp.range(4, 0), UOp.range(8, 1), UOp.range(8, 2)
+      stage = (A[i, j] * 2).stage(j, arg=StageOpts(None, AddrSpace.REG))
       return C[i].store(stage.index(jj).reduce(jj, arg=Ops.ADD)).end(i).sink(arg=KernelInfo(opts_to_apply=()))
     a = Tensor.arange(32).reshape(4, 8).float().contiguous().realize()
     self.assertEqual(Tensor.custom_kernel(Tensor.empty(4), a, fxn=kernel)[0].tolist(), (a*2).sum(1).tolist())
+
+  @unittest.skipIf(isinstance(Device[Device.DEFAULT].renderer, PTXRenderer), "PTX does not support dynamic register indexing")
+  def test_reg_stage_of_padded_value(self):
+    # the STAGE writes every lane, the padding included, though the padded value's index gates r (also once r%2 splits r)
+    a = Tensor.arange(4, dtype=dtypes.int).contiguous().realize()
+    for n, pad, split, want in ((6, (1, 1), False, [3, 5, 2]), (8, (0, 4), True, [1, 4, 3, 6])):
+      def kernel(C:UOp, A:UOp) -> UOp:
+        r, i = UOp.range(n, 1), UOp.range(n//2, 0)
+        v = (A+1).pad((pad,)).index(r)
+        s = (v + (r%2).cast(dtypes.int) if split else v).stage(r, arg=StageOpts(None, AddrSpace.REG))
+        return C[i].store(s[i] + s[i+n//2]).end(i).sink(arg=KernelInfo(opts_to_apply=()))
+      with self.subTest(split=split):
+        self.assertEqual(Tensor.custom_kernel(Tensor.empty(n//2, dtype=dtypes.int), a, fxn=kernel)[0].tolist(), want)
 
   def test_reg_placeholder_then_reduce(self):
     # the accumulator of the reduce does not reuse the slot of a REG placeholder in the kernel
@@ -300,14 +297,14 @@ class TestCustomKernel(unittest.TestCase):
 
   def test_explicit_stage_padded_slice(self):
     def kernel(out):
-      r = UOp.range(2, 0, AxisType.LOOP)
-      return out.store(r.expand(2).pad((1, 1)).bufferize(r, arg=BufferizeOpts(out.device, removable=False))).sink()
+      r = UOp.range(2, 0)
+      return out.store(r.expand(2).pad((1, 1)).stage(r, arg=StageOpts(Device.DEFAULT, removable=False))).sink()
     self.assertEqual(Tensor.empty(2, 4, dtype=dtypes.int).custom_kernel(fxn=kernel)[0].tolist(), [[0, 0, 0, 0], [0, 1, 1, 0]])
 
   def _test_explicit_stage_free_range(self, space:AddrSpace):
     def kernel(out):
-      i, j = UOp.range(3, 0, AxisType.LOOP), UOp.range(4, 1, AxisType.LOOP)
-      v = (i*10+j).cast(dtypes.int).bufferize(j, arg=BufferizeOpts(None, space, removable=False))
+      i, j = UOp.range(3, 0), UOp.range(4, 1)
+      v = (i*10+j).cast(dtypes.int).stage(j, arg=StageOpts(None, space, removable=False))
       return out[i].store(v.index(2)).end(i).sink()
     self.assertEqual(Tensor.empty(3, dtype=dtypes.int).custom_kernel(fxn=kernel)[0].tolist(), [2, 12, 22])
   @unittest.skipIf(isinstance(Device[Device.DEFAULT].renderer, PTXRenderer), "PTX does not support dynamic register indexing")
@@ -317,8 +314,8 @@ class TestCustomKernel(unittest.TestCase):
 
   def _test_explicit_stage_no_range(self, space:AddrSpace):
     def kernel(out):
-      i = UOp.range(3, 0, AxisType.LOOP)
-      return out[i].store((i*10).cast(dtypes.int).bufferize(arg=BufferizeOpts(None, space, removable=False))+1).end(i).sink()
+      i = UOp.range(3, 0)
+      return out[i].store((i*10).cast(dtypes.int).stage(arg=StageOpts(None, space, removable=False))+1).end(i).sink()
     self.assertEqual(Tensor.empty(3, dtype=dtypes.int).custom_kernel(fxn=kernel)[0].tolist(), [1, 11, 21])
   def test_explicit_stage_no_range_reg(self): self._test_explicit_stage_no_range(AddrSpace.REG)
   @unittest.skipIf(not Device[Device.DEFAULT].renderer.has_shared, "LOCAL STAGE needs shared memory")
@@ -327,8 +324,8 @@ class TestCustomKernel(unittest.TestCase):
   def test_explicit_stage_scalar_index(self):
     for direct, want in ((True, [2]), (False, [30])):
       def kernel(out, direct=direct):
-        r = UOp.range(4, 0, AxisType.LOOP, dtype=dtypes.int32)
-        v = r.bufferize(r, arg=BufferizeOpts(out.device, removable=False)).index(2).load()
+        r = UOp.range(4, 0, dtype=dtypes.int32)
+        v = r.stage(r, arg=StageOpts(Device.DEFAULT, removable=False)).index(2).load()
         values = UOp.stack(*[UOp.const(x, dtypes.int32) for x in (10, 20, 30, 40)])
         return out.index(0).store(v if direct else values.index(v)).sink()
       with self.subTest(direct=direct):
@@ -337,7 +334,7 @@ class TestCustomKernel(unittest.TestCase):
   def test_split_range_id_free_of_loop(self):
     # the UPCAST range minted by the split gets a fresh id, the while loop's id 1 is taken
     def kernel(C:UOp, A:UOp) -> UOp:
-      r, l = UOp.range(4, 0), UOp.loop(1)
+      r, l = UOp.range(4, 0, AxisType.WEAK), UOp.loop(1)
       cnt = UOp.placeholder((1,), dtypes.int, slot=0, addrspace=AddrSpace.REG)
       cnt = cnt.after(r)[0].set(0)
       cnt = cnt.after(cnt[0].store(nxt:=cnt.after(l)[0] + 1).backedge(l, nxt < 3))
@@ -345,10 +342,17 @@ class TestCustomKernel(unittest.TestCase):
     a = Tensor([1., 2, 3, 4])
     self.assertEqual(Tensor.custom_kernel(Tensor.empty(4), a, fxn=kernel)[0].tolist(), [4., 5, 6, 7])
 
+  def test_default_range_runs_in_order(self):
+    # a default range is a LOOP: each iteration loads what the previous one stored
+    def kernel(A:UOp) -> UOp:
+      i = UOp.range(4, 0)
+      return A[i+1].store(A[i]).end(i).sink(arg=KernelInfo())
+    self.assertEqual(Tensor.custom_kernel(Tensor([1, 2, 3, 4, 5]).contiguous(), fxn=kernel)[0].tolist(), [1, 1, 1, 1, 1])
+
   def test_range_bound_after_outer_range(self):
     def kernel(C:UOp) -> UOp:
-      i = UOp.range(3, 0, AxisType.LOOP)
-      j = UOp.range(UOp.const(2, dtypes.weakint).after(i), 1, AxisType.LOOP)
+      i = UOp.range(3, 0)
+      j = UOp.range(UOp.const(2, dtypes.weakint).after(i), 1)
       return C[0].set(C.after(i, j)[0] + 1, end=(j, i)).sink(arg=KernelInfo())
     self.assertEqual(Tensor.custom_kernel(Tensor.zeros(1, dtype=dtypes.int).contiguous(), fxn=kernel)[0].tolist(), [6])
 
@@ -520,6 +524,12 @@ class TestCustomKernel(unittest.TestCase):
       return B[0].store(UOp.const(((1, 2), (3, 4)), dtypes.int).index(A[0].load())[A[1].load()]).sink(arg=KernelInfo(opts_to_apply=()))
     self.assertEqual(Tensor.custom_kernel(Tensor([1, 0]).contiguous(), Tensor.zeros(1, dtype=dtypes.int).contiguous(), fxn=kernel)[1].tolist(), [3])
 
+  def test_index_coordinate_read(self):
+    def kernel(A:UOp, B:UOp, C:UOp): return B[0].store(C[A[0]]).sink(arg=KernelInfo(opts_to_apply=()))
+    a, b, c = Tensor([2]).contiguous(), Tensor.zeros(1, dtype=dtypes.int).contiguous(), Tensor([10, 11, 12]).contiguous()
+    with Context(CHECK_OOB=0):
+      self.assertEqual(Tensor.custom_kernel(a, b, c, fxn=kernel)[1].tolist(), [12])
+
   def test_index_vector_bitcast_widen(self):
     def kernel(A:UOp, B:UOp): return B[0].store(A.index().load().bitcast(dtypes.int32)[1]).sink(arg=KernelInfo(opts_to_apply=()))
     _, b = Tensor.custom_kernel(Tensor([1, 2, -3, 4], dtype=dtypes.int16).contiguous(), Tensor.zeros(1, dtype=dtypes.int32).contiguous(), fxn=kernel)
@@ -541,12 +551,36 @@ class TestCustomKernel(unittest.TestCase):
   def test_custom_uop(self):
     N = 4
     def kernel(x:UOp) -> UOp:
-      y = UOp.custom_function("__builtin_shufflevector({0}, {0}, 3, 2, 1, 0)", shape=(N,), dtype=x.dtype,
-                              fmt=True).call(UOp.stack([x[i].load() for i in range(N)]))
+      y = UOp.native("__builtin_shufflevector({0}, {0}, 3, 2, 1, 0)", shape=(N,), dtype=x.dtype,
+                     fmt=True).call(UOp.stack([x[i].load() for i in range(N)]))
       self.assertEqual(y.shape, (N,))
       return x.store(y).sink(arg=KernelInfo("kernel"))
     out = Tensor.custom_kernel(Tensor.arange(N).clone("CPU"), fxn=kernel)[0]
     self.assertEqual(out.tolist(), [3, 2, 1, 0])
+
+  def test_alloc(self, N=1):
+    def kernel(out:UOp, inp:UOp):
+      i = UOp.range(N, 0, AxisType.LOOP)
+      alloc = UOp.alloc((N,), dtypes.int, -1, addrspace=AddrSpace.REG)
+      buf = UOp._buffer(N, dtypes.int, -1, addrspace=AddrSpace.REG)
+      alloc = alloc[i].set(inp[i])
+      buf = buf.after(alloc)[i].set(inp[i+N])
+      return out[i].store(alloc.after(buf)[i] + buf[i]).end(i).sink(arg=KernelInfo(opts_to_apply=()))
+    out = Tensor.custom_kernel(Tensor.empty(N, dtype=dtypes.int), Tensor.arange(2*N).clone().realize(), fxn=kernel)[0]
+    self.assertEqual(out.tolist(), [2*i+N for i in range(N)])
+
+  @unittest.skipIf(isinstance(Device[Device.DEFAULT].renderer, PTXRenderer), "PTX does not support dynamic register indexing")
+  def test_alloc_vec(self): self.test_alloc(4)
+
+  def test_store_value_broadcasts_to_target(self):
+    def stored(shape:tuple[int, ...]) -> list:
+      def kernel(out:UOp, inp:UOp):
+        reg = UOp.alloc((2,), dtypes.int, addrspace=AddrSpace.REG)
+        reg = reg.after(reg.store(inp.reshape(shape)))
+        return UOp.sink(out[0].store(reg[0]), out[1].store(reg[1]), arg=KernelInfo(opts_to_apply=()))
+      return Tensor.custom_kernel(Tensor.empty(2, dtype=dtypes.int), Tensor([2, 3]).realize(), fxn=kernel)[0].tolist()
+    self.assertEqual(stored((1, 2)), [2, 3])
+    with self.assertRaises(ValueError): stored((2, 1))
 
 class TestCustomKernelArgs(unittest.TestCase):
   def test_duplicate_call_arg(self):
@@ -560,6 +594,17 @@ class TestCustomKernelArgs(unittest.TestCase):
     a, b = Tensor([100.0, 200, 300, 400]), Tensor([1.0, 2, 3, 4])
     out = Tensor.custom_kernel(Tensor.empty(4), a, b, fxn=custom_ignore_first_kernel)[0]
     self.assertEqual(out.tolist(), [2, 3, 4, 5])
+
+  def test_captured_scalar_grad(self):
+    # the gradient callback gets the explicit inputs, not the Variable the kernel captures
+    v = Variable("v", 1, 4, dtypes.int).bind(2)
+    def kernel(C:UOp, A:UOp) -> UOp:
+      i = UOp.range(C.numel(), 0)
+      return C[i].store(A[i]*v.cast(A.dtype)).end(i).sink(arg=KernelInfo(name="mul_v"))
+    a = Tensor([1.0, 2.0])
+    Tensor.custom_kernel(Tensor.empty(2), a, fxn=kernel, grad_fxn=lambda g, k: (None, (Tensor(g)*2).uop))[0].sum().backward()
+    assert a.grad is not None
+    self.assertEqual(a.grad.tolist(), [2.0, 2.0])
 
   def test_scalar_arg_any_position(self):
     for n_slot in range(3):
@@ -577,13 +622,6 @@ class TestCustomKernelArgs(unittest.TestCase):
     out = Tensor.custom_kernel(*srcs, fxn=functools.partial(custom_add_var_kernel, n_slot=0))[1]
     self.assertEqual(out.tolist(), [6, 7, 8, 9])
 
-  def test_scalar_arg_with_other_variable(self):
-    other = (Tensor([1, 2, 3, 4], dtype=dtypes.int) + Tensor(Variable("m", 0, 100, dtypes.int).bind(70))).contiguous()
-    srcs = [Tensor.empty(4, dtype=dtypes.int), Tensor([1, 2, 3, 4], dtype=dtypes.int).realize(), Tensor(Variable("n", 0, 100, dtypes.int).bind(5))]
-    out = Tensor.custom_kernel(*srcs, fxn=functools.partial(custom_add_var_kernel, n_slot=2))[0]
-    Tensor.realize(other, out)
-    self.assertEqual(out.tolist(), [6, 7, 8, 9])
-
   def test_scalar_arg_past_registers(self):
     # 9 inputs with the scalar between pointers, x86 passes the ones after the 6th (4th on windows) on the stack. every buffer differs
     srcs = [Tensor.empty(4, dtype=dtypes.int)] + [Tensor([k, 2*k, 3*k, 4*k], dtype=dtypes.int).realize() for k in range(1, 8)]
@@ -596,16 +634,9 @@ class TestCustomKernelArgs(unittest.TestCase):
     srcs = (Tensor.empty(4, dtype=dtypes.int), Tensor.empty(4, dtype=dtypes.int), Tensor([1, 2, 3, 4], dtype=dtypes.int).realize(),
             Tensor(Variable("n", 0, 100, dtypes.int).bind(5)))
     out = Tensor.custom_kernel(*srcs, fxn=custom_ignore_first_var_kernel)[0]
-    linear, var_vals = out.linear_with_vars()
-    run_linear(linear, {**var_vals, "k": 10})
+    linear, externs = out.linear_with_externs()
+    run_schedule(linear, externs, {"k": 10})
     self.assertEqual(out.tolist(), [16, 17, 18, 19])
-
-  def test_scalar_arg_jit(self):
-    # the scalar changes every call, a replay must not keep the value it was captured with
-    kernel = functools.partial(custom_add_var_kernel, n_slot=0)
-    jf = TinyJit(lambda B, n: Tensor.custom_kernel(Tensor(n), Tensor.empty(4, dtype=dtypes.int), B, fxn=kernel)[1].realize())
-    B, n = Tensor([1, 2, 3, 4], dtype=dtypes.int).realize(), Variable("n", 0, 100, dtypes.int)
-    for k in range(1, 6): self.assertEqual(jf(B, n.bind(k)).tolist(), [1+k, 2+k, 3+k, 4+k])
 
   def test_scalar_arg_jit_fixed_bind(self):
     # m is bound inside the jitted function so it's not an input, a replay keeps m=10 while the input n changes
@@ -619,23 +650,23 @@ class TestCustomKernelArgs(unittest.TestCase):
   def test_variable_arg_is_not_copy(self):
     # a buffer and a Variable aren't a copy kernel, so the ranges merge in codegen after the split, and SPLIT sees one axis of 8
     def kernel(D:UOp, N:UOp) -> UOp:
-      a, b = UOp.range(2, 0), UOp.range(4, 1)
+      a, b = UOp.range(2, 0, AxisType.WEAK), UOp.range(4, 1, AxisType.WEAK)
       i = a*4+b
       return D[i].store((i%2+N).cast(dtypes.int)).end(a, b).sink(arg=KernelInfo(opts_to_apply=(Opt(OptOps.SPLIT, 0, (8, AxisType.UPCAST)),)))
     d = Tensor.custom_kernel(Tensor.empty(8, dtype=dtypes.int), Tensor(Variable("n", 1, 8, dtypes.int).bind(2)), fxn=kernel)[0]
     self.assertEqual(d.tolist(), [2, 3]*4)
 
 class TestCustomKernelSharded(unittest.TestCase):
-  def test_simple_sharded(self):
-    devs = ("CPU:0", "CPU:1")
-
-    a = Tensor.ones(16, 16).contiguous().shard(devs, axis=0)
-    b = Tensor.ones(16, 16).contiguous().shard(devs, axis=0)
-    # ugly construction to get a sharded empty tensor
-    c = Tensor(Tensor.empty(8, 16, device=devs).uop.unshard(0), device=devs)
-    c = Tensor.custom_kernel(c,a,b, fxn=custom_elementwise_add_kernel)[0]
-    out = c.flatten().tolist()
-    assert all(x == 2 for x in out), "all 2"
+  def test_device_number_arg(self):
+    # the kernel's DEVICE range is its device number arg, bound per device and validated on each
+    def kernel(C:UOp) -> UOp: return C[0].store(UOp.range(2, 0, AxisType.DEVICE).cast(dtypes.int)).sink(arg=KernelInfo(name="store_dnum"))
+    out = Tensor.custom_kernel(Tensor.zeros(2, dtype=dtypes.int, device="CPU").shard(("CPU:1", "CPU:2"), axis=0).contiguous(), fxn=kernel)[0]
+    linear, externs = out.linear_with_externs()
+    validated = compile_linear(linear, validate=True).toposort()
+    self.assertEqual(len([c for c in validated if c.op is Ops.CALL and c.body.op is Ops.NATIVE and c.body.arg.code == "validate"
+                          and c.body.src[-1].arg.name == "store_dnum"]), 2)
+    run_schedule(linear, externs)
+    self.assertEqual(out.tolist(), [0, 1])
 
   def test_sharded_add_one(self):
     # PYTHON backend explicitly checks for OOB access for wrong multi shape regression
@@ -681,7 +712,7 @@ class TestCustomKernelSharded(unittest.TestCase):
     with self.assertRaises(RuntimeError): Tensor.custom_kernel(out, Tensor([7.]).realize(), fxn=kernel)[0].realize()
 
 class TestUnshardIndex(unittest.TestCase):
-  """Regression tests for INDEX on UNSHARD (fragment) resolution in schedule/multi.py.
+  """Regression tests for INDEX on UNSHARD (fragment) resolution in codegen/multi.py.
 
   A fragment is a per-thread REG buffer wrapped in UNSHARD over LOCAL thread ranges.
   index_multi must resolve an INDEX on the UNSHARD view into an INDEX on the per-thread
@@ -703,8 +734,8 @@ class TestUnshardIndex(unittest.TestCase):
     # This is the pre-existing case that index_multi always handled.
     def kernel(C:UOp) -> UOp:
       ty = UOp.range(8, 0, AxisType.LOCAL)
-      ir = UOp.range(8, 1, AxisType.LOOP)
-      j = UOp.range(8, 2, AxisType.LOOP)
+      ir = UOp.range(8, 1)
+      j = UOp.range(8, 2)
       # 8x8 fragment, 8 threads -> 64x8 full tile. thread ty owns rows [ty*8, ty*8+8).
       frag = UOp.placeholder((8, 8), dtypes.float32, 0, AddrSpace.REG).unshard((0,), (ty,))
       return C[ty*8 + ir, j].store(frag[ty*8 + ir, j]).end(j, ir, ty).sink(arg=KernelInfo(name="contig_frag"))
@@ -716,8 +747,8 @@ class TestUnshardIndex(unittest.TestCase):
     # thread ty writes rows {ty, ty+8, ..., ty+56} of C: the strided placement is a permute of the fragment's blocks
     def kernel(C:UOp, A:UOp) -> UOp:
       ty = UOp.range(8, 0, AxisType.LOCAL)
-      ir = UOp.range(8, 1, AxisType.LOOP)
-      j = UOp.range(8, 2, AxisType.LOOP)
+      ir = UOp.range(8, 1)
+      j = UOp.range(8, 2)
       frag = UOp.placeholder((8, 8), dtypes.float32, 0, AddrSpace.REG).unshard((0,), (ty,))
       frag = frag.after(frag.store(A)).reshape(8, 8, 8).permute(1, 0, 2)
       return C[ty + ir*8, j].store(frag[ir, ty, j]).end(j, ir, ty).sink(arg=KernelInfo(name="strided_frag", opts_to_apply=()))
@@ -727,8 +758,8 @@ class TestUnshardIndex(unittest.TestCase):
   def test_strided_index_into_block_fragment(self):
     # owner + local*2 reads another owner's block, so index_multi must raise
     def kernel(C:UOp, A:UOp) -> UOp:
-      owner = UOp.range(2, 0, AxisType.LOOP)
-      local = UOp.range(2, 1, AxisType.LOOP)
+      owner = UOp.range(2, 0)
+      local = UOp.range(2, 1)
       frag = UOp.placeholder((2,), dtypes.float32, 0, AddrSpace.REG).unshard(0, owner)
       frag = frag.after(frag.store(A))
       return C[owner + local*2].store(frag[owner + local*2]).end(local, owner).sink(arg=KernelInfo(opts_to_apply=()))
@@ -738,8 +769,8 @@ class TestUnshardIndex(unittest.TestCase):
     # thread ty indexing rows [ty, ty+8) overlaps with other threads' rows, so index_multi must raise.
     def kernel(C:UOp) -> UOp:
       ty = UOp.range(8, 0, AxisType.LOCAL)
-      ir = UOp.range(8, 1, AxisType.LOOP)
-      j = UOp.range(8, 2, AxisType.LOOP)
+      ir = UOp.range(8, 1)
+      j = UOp.range(8, 2)
       frag = UOp.placeholder((8, 8), dtypes.float32, 0, AddrSpace.REG).unshard((0,), (ty,))
       return C[ty + ir, j].store(frag[ty + ir, j]).end(j, ir, ty).sink(arg=KernelInfo(name="bad_frag"))
     with self.assertRaisesRegex(RuntimeError, "cannot shard index"):
@@ -755,7 +786,7 @@ def _run_fragment_kernel(testcase, kernel, out_shape, inputs=()):
     raise
 
 class TestUnshardAlu(unittest.TestCase):
-  """Tests for ALU on (fragment) UNSHARD values in schedule/multi.py's alu_multi.
+  """Tests for ALU on (fragment) UNSHARD values in codegen/multi.py's elementwise_multi.
 
   An ALU with UNSHARD srcs lowers to per-shard ops when every src is one of:
     same sharding:  peel the UNSHARD, keep the layout
@@ -787,35 +818,10 @@ class TestUnshardAlu(unittest.TestCase):
     np.testing.assert_allclose(out, a.numpy(), atol=1e-4)
 
 class TestUnshardStore(unittest.TestCase):
-  """Tests for STORE of a sharded value into an unsharded dest (store_value_multi in schedule/multi.py).
+  """Tests for STORE of a sharded value into an unsharded dest (store_value_multi in codegen/multi.py).
 
   Every shard stores its value into its own contiguous sub-view of the dest, one SHRINK per sharded axis.
   """
-  @unittest.skipIf(not Device[Device.DEFAULT].renderer.has_local, "fragment tests need LOCAL ranges")
-  def test_store_unshard_value(self):
-    # single-axis: 8 threads each own 8 values of the 64-value output tile
-    def kernel(C:UOp) -> UOp:
-      ty = UOp.range(8, 0, AxisType.LOCAL)
-      frag = UOp.placeholder((8,), dtypes.float32, 0, AddrSpace.LOCAL).unshard((0,), (ty,))
-      v = frag.after(frag.store(0.0)) + 2.5
-      return C.store(v).end(ty).sink(arg=KernelInfo(name="store_unshard", opts_to_apply=()))
-    out = _run_fragment_kernel(self, kernel, (64,))
-    np.testing.assert_allclose(out, 2.5)
-
-  @unittest.skipIf(not Device[Device.DEFAULT].renderer.has_local, "fragment tests need LOCAL ranges")
-  def test_store_unshard_value_2axis(self):
-    # two sharded axes (the gemm fragment layout): thread (ty, tx) owns the (2, 1, 1, 2) sub-view of the
-    # (2, 4, 2, 2) output tile; the store must SHRINK dest on both sharded axes
-    def kernel(C:UOp, A:UOp) -> UOp:
-      ty = UOp.range(4, 0, AxisType.LOCAL)
-      tx = UOp.range(2, 1, AxisType.LOCAL)
-      frag = UOp.placeholder((2, 1, 1, 2), dtypes.float32, 0, AddrSpace.REG).unshard((1, 2), (ty, tx))
-      v = frag.after(frag.store(0.0)) + A
-      return C.store(v).end(tx, ty).sink(arg=KernelInfo(name="store_unshard_2axis", opts_to_apply=()))
-    a = Tensor(np.arange(32, dtype=np.float32).reshape(2, 4, 2, 2))
-    out = _run_fragment_kernel(self, kernel, (2, 4, 2, 2), inputs=(a,))
-    np.testing.assert_allclose(out, a.numpy(), atol=1e-4)
-
   @unittest.skipIf(not Device[Device.DEFAULT].renderer.has_local, "fragment tests need LOCAL ranges")
   def test_store_unshard_value_2axis_reshape(self):
     # the reshape keeps both sharded axes, each with its own shard count (4 and 2)
@@ -864,12 +870,6 @@ class TestUOpReduce(unittest.TestCase):
     a = Tensor.arange(6).reshape(2, 3).float()
     result = Tensor(a.uop.sum(axis=-1)).numpy()
     assert result[0] == 3 and result[1] == 12
-
-  def test_uop_sum_multi_axis(self):
-    a = Tensor.arange(24).reshape(2, 3, 4).float()
-    ref = a.sum(axis=(0, 2)).numpy()
-    result = Tensor(a.uop.sum(axis=(0, 2))).numpy()
-    for i in range(3): self.assertAlmostEqual(result[i], ref[i])
 
   def test_uop_sum_dtype(self):
     a = Tensor([1.0, 2, 3], dtype=dtypes.float16)

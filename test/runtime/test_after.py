@@ -121,6 +121,15 @@ class TestAfterCounterexamples(unittest.TestCase):
     with self.assertRaises(RuntimeError):
       Tensor(x.after(x.store(1), x.store(2))).realize()
 
+  def test_store_broadcasts_value_to_target(self):
+    def stored(shape:tuple[int, ...], y:Tensor) -> list:
+      x = Tensor.zeros(*shape, dtype=dtypes.int).contiguous().realize().uop
+      return Tensor(x.after(x.store(y.contiguous().realize().uop))).tolist()
+    self.assertEqual(stored((2, 3), Tensor([[3], [5]])), [[3, 3, 3], [5, 5, 5]])
+    self.assertEqual(stored((2, 3), Tensor([1, 2, 3])), [[1, 2, 3], [1, 2, 3]])
+    self.assertEqual(stored((3,), Tensor([[7, 8, 9]])), [7, 8, 9])
+    with self.assertRaises(ValueError): stored((2, 1), Tensor([[1, 2, 3], [4, 5, 6]]))
+
 class TestAfterInvalidStore(unittest.TestCase):
   def test_partial_invalid_store_keeps_uncovered_reads(self):
     x = Tensor([10., 20., 30., 40.]).realize()
@@ -131,11 +140,9 @@ class TestAfterInvalidStore(unittest.TestCase):
     x = Tensor.empty(4).uop
     self.assertEqual(Tensor(x.after(x.store(5), x.store(Invalid))).tolist(), [5]*4)
 
-  def test_expand_view_invalid_assign_keeps_uncovered_reads(self):
-    x = Tensor([[10., 11., 12., 13.], [20., 21., 22., 23.], [30., 31., 32., 33.], [40., 41., 42., 43.]]).realize()
-    v = x[:1, :].expand(4, 4)
-    v.assign(Tensor.invalids(4, 4, dtype=dtypes.float))
-    self.assertEqual(v.contiguous().tolist(), [[10., 11., 12., 13.]]*4)
+  def test_expand_view_invalid_assign_raises(self):
+    v = Tensor.ones(1, 4).contiguous().realize().expand(4, 4)
+    with self.assertRaises(RuntimeError): v.assign(Tensor.invalids(4, 4, dtype=dtypes.float))
 
 if __name__ == "__main__":
   unittest.main()
